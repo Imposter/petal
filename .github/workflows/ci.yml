@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build · ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-26-intel: current SDK (Liquid Glass). The arm64 macos-26 runners are often short of capacity,
+        # and jobs waiting for one are cancelled after 15 minutes; the Intel image has the same macOS and Xcode.
+        # macos-15 (arm64): older SDK, checks the fallback code paths still compile.
+        # Between them, the launch test runs on both architectures.
+        runner: [macos-26-intel, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Build universal app
+        env:
+          PETAL_UNIVERSAL: "1"
+          PETAL_BUILD: ${{ github.run_number }}
+        run: ./build.sh
+
+      - name: Verify bundle
+        run: |
+          APP=build/Petal.app
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          lipo "$APP/Contents/MacOS/Petal" -verify_arch arm64 x86_64
+          test -f "$APP/Contents/Resources/AppIcon.icns"
+
+      - name: Launch smoke test
+        run: |
+          open build/Petal.app
+          sleep 5
+          pgrep -x Petal || { echo "::error::Petal exited on launch"; exit 1; }
+          pkill -x Petal
+
+      - name: Package
+        if: matrix.runner == 'macos-26-intel'
+        run: scripts/package.sh "0.0.0-ci.${{ github.run_number }}"
+
+      - name: Upload build
+        if: matrix.runner == 'macos-26-intel'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Petal-ci-${{ github.run_number }}
+          path: dist/
+          retention-days: 14
